@@ -37,6 +37,7 @@ def initialize_indexes():
     db.game_problems.create_index([('task_id', 1), ('content_version', 1)], unique=True)
     db.problem_runs.create_index([('session_id', 1), ('started_at', 1)])
     db.problem_runs.create_index([('task_id', 1), ('started_at', 1)])
+    db.problem_runs.create_index([('started_at', 1)])  # period-limited session lookup (load_snapshot)
     db.solution_attempts.create_index([('run_id', 1), ('number', 1)], unique=True)
     db.gameplay_events.create_index([('session_id', 1), ('sequence', 1)], unique=True)
     db.gameplay_events.create_index([('run_id', 1), ('occurred_at', 1)])
@@ -161,8 +162,15 @@ def load_snapshot(members, start, end, filters):
     """Two time scopes: event window and started-run cohort followed to current outcome."""
     member_map = {str(member.pk): member for member in members}
     db = database()
+    # Period limit: read only the sessions that have a run started or an event in the window (both looked up
+    # by time indexes), not every session of every player. Runs and events outside the window were never used
+    # except to follow a cohort run's later outcome, and those runs' sessions are in this set by definition.
+    window = {'$gte': start, '$lt': end}
+    session_ids = set(db.problem_runs.distinct('session_id', {'started_at': window}))
+    session_ids.update(db.gameplay_events.distinct('session_id', {'occurred_at': window}))
     sessions = {doc['_id']: from_document(PlaySession, doc) for doc in db.game_sessions.find({
-        'player_id': {'$in': list(member_map)}, **({'topic': filters['topic']} if filters['topic'] else {})})}
+        '_id': {'$in': sorted(session_ids)}, 'player_id': {'$in': list(member_map)},
+        **({'topic': filters['topic']} if filters['topic'] else {})})}
     problem_query = {key: filters[key] for key in ('task_id', 'content_version') if filters[key]}
     catalog_filter = bool(filters.get('category') or filters.get('game_id'))
     if catalog_filter:
@@ -221,7 +229,7 @@ def load_snapshot(members, start, end, filters):
     from .pipeline_events import analytics_snapshot, completion_times
     p_sessions, _, p_events, p_cohort = analytics_snapshot(members, start, end, filters)
     cohort = [runs[doc['_id']] for doc in cohort_docs]
-    mark_replays([*cohort, *p_cohort], sessions, problems, end, completion_times)
+    mark_replays([*cohort, *p_cohort], problems, end, completion_times)
     return (
         Records([*(session for key, session in sessions.items() if start <= session.started_at < end
                    and (matching_session_ids is None or key in matching_session_ids)), *p_sessions.values()]),
@@ -237,7 +245,7 @@ def game_key(task_id):
     return game['code'] if game else str(task_id or '').upper()
 
 
-def mark_replays(runs, sessions, problems, end, pipeline_completions):
+def mark_replays(runs, problems, end, pipeline_completions):
     """Set run.is_replay: the same player had already completed the same game in an earlier run.
 
     Earlier means a completed run whose end is at or before this run's start; it may be before the
@@ -258,7 +266,10 @@ def mark_replays(runs, sessions, problems, end, pipeline_completions):
             first[key] = at
 
     db = database()
-    owner = {key: str(s.player_id) for key, s in sessions.items() if str(s.player_id) in players}
+    # Earlier completions can be in sessions before the selected window: look up the players' session owners
+    # directly (ids only, index player_id+started_at) instead of the window's sessions.
+    owner = {doc['_id']: str(doc['player_id']) for doc in db.game_sessions.find(
+        {'player_id': {'$in': sorted(players)}, 'started_at': {'$lt': end}}, {'player_id': 1})}
     if owner:
         done = list(db.problem_runs.find({'status': 'completed', 'session_id': {'$in': list(owner)}, 'ended_at': {'$lt': end}},
                                          {'session_id': 1, 'task_id': 1, 'ended_at': 1}))
