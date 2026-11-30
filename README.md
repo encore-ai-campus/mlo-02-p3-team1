@@ -34,7 +34,7 @@
 | 🎮 미니게임 | 🏝 3D 월드 | ⚡ 실시간 처리 | ⏱ 대시보드 반영 |
 |:---:|:---:|:---:|:---:|
 | **24종**<br><sub>자료구조·알고리즘·SQL·데이터</sub> | **섬 7개**<br><sub>다리로 연결된 월드</sub> | **초당 200건**<br><sub>유입을 그대로 따라감</sub> | **평시 10~18초**<br><sub>게임 행동 → 관리자 화면</sub> |
-| 🚀 **원격 적재 약 9배**<br><sub>초당 17~24건 → 219건</sub> | 🔁 **Silver MERGE 약 3.5배**<br><sub>5.35초 → 1.55초</sub> | 🪶 **쉬는 중 Kafka CPU**<br><sub>p95 81~123% → 5~6%</sub> | 🛡 **MongoDB 130초 정지**<br><sub>수집 계속 · Spark 재시작 0회</sub> |
+| 🚀 **원격 적재 약 3.4배**<br><sub>초당 57.0건 → 193.6건 (같은 조건)</sub> | 🔁 **Silver MERGE 약 3.5배**<br><sub>5.35초 → 1.55초</sub> | 🪶 **쉬는 중 Kafka CPU**<br><sub>p95 81~123% → 5~6%</sub> | 🛡 **MongoDB 130초 정지**<br><sub>수집 계속 · Spark 재시작 0회</sub> |
 
 <sub>모든 수치는 같은 로컬 PC(Windows 11 ARM64, WSL2 Docker, Spark 4코어)에서 직접 잰 값입니다. 운영 환경 수치가 아닙니다. 근거: [구조 비교와 최적화](docs/presentation/NODEVERSE_파이프라인_구조비교_최적화.md), [Silver MERGE·압축 보완](docs/changes/2026-11-21_silver_merge_scaling.md)</sub>
 
@@ -123,7 +123,7 @@ code mlo-02-p3-team1/nodeverse.code-workspace
 | ① | 게임 PC | 학습 행동 → 이벤트 생성 → 디스크 큐 → `POST /v2/events` |
 | ② | 파이프라인 PC (.81) | 게이트웨이 :8000 → 수집기가 검사 후 Kafka에 기록, 202 응답 |
 | ③ | 〃 | Spark Bronze(원본) → Silver(검증·중복 제거) → Gold(1분·5분 집계) |
-| ④ | 〃 | Gold → 로컬 MongoDB `rt_*`, Silver → outbox |
+| ④ | 〃 | Gold → 로컬 MongoDB `rt_*`, Silver → outbox (성공·실패 기록 모두 두 갈래로 감) |
 | ⑤ | 〃 → DB PC (.167) | remote-writer가 MySQL `game_members`, MongoDB 세션·시도·이벤트와 `rt_*` 사본으로 적재 |
 | ⑥ | 대시보드 PC (.29) | Django가 MySQL·MongoDB를 읽어 `/staff/` 화면에 표시 |
 | ⑦ | 파이프라인 PC | 관측소(:8011)가 Spark 진행 파일·로컬 MongoDB를 읽어 처리 상태와 경고 표시 |
@@ -175,15 +175,17 @@ code mlo-02-p3-team1/nodeverse.code-workspace
 
 ### 원격 적재 지연 단축
 
-풀이 순서(세션 안 순번)는 지키면서 원격 적재 대기를 48.8초 → 2.9초로 줄였습니다(로컬 실측, 초당 200건 유입). → [구조 비교와 최적화](docs/presentation/NODEVERSE_파이프라인_구조비교_최적화.md)
+풀이 순서(세션 안 순번)는 지키면서 원격 적재 대기를 48.8초 → 2.9초로, 처리량을 초당 57.0건 → 193.6건으로 개선했습니다(로컬 실측, 같은 조건 초당 200건 유입). 처음 구조는 다른 부하에서 초당 17~24건, 작업자만 따로 재면 초당 219건입니다. → [구조 비교와 최적화](docs/presentation/NODEVERSE_파이프라인_구조비교_최적화.md)
 
-<img src="docs/readme/deck-remote-writer.png" width="900" alt="원격 적재 대기 48.8초에서 2.9초로: 200건씩 선점, 세션별 최대 8스레드, 캐시로 이벤트당 DB 왕복 26회에서 10회">
+<img src="docs/readme/deck-remote-writer.png" width="900" alt="원격 적재 대기 48.8초에서 2.9초로, 처리량 초당 57.0건에서 193.6건으로: 1차 200건씩 선점·연결 풀·세션별 최대 8스레드(17~24건 → 60~90건), 8차 배치 적재 시각 통일·대기 행 함께 깨우기·캐시로 이벤트당 DB 왕복 26회에서 10회">
 
 ### Delta 튜닝
 
 같은 처리 경로에서 처리 방식만 바꿔 비용을 줄였습니다(로컬 실측). → [Delta 튜닝 상세](pipeline/README.md#delta-튜닝-비교)
 
-<img src="docs/readme/deck-delta-tuning.png" width="900" alt="같은 경로에서 처리 방식만 바꿔 비용 절감: MERGE 범위 좁히기 5.35초에서 1.55초, 압축은 필요한 만큼만 +420MB에서 +2MB, 헬스체크 가볍게 유휴 CPU 감소, 집계는 최근 5분만 5.8초에서 2.3초">
+<img src="docs/readme/deck-delta-tuning.png" width="900" alt="같은 경로에서 처리 방식만 바꿔 비용 절감: MERGE 범위 좁히기로 기록이 쌓여도 MERGE 범위가 커지지 않음, 압축은 필요한 만큼만 바꿔 Silver MERGE 중앙값 5.35초에서 1.55초·디스크 증가 +420MB에서 +2MB">
+
+<sub>Silver MERGE 5.35초 → 1.55초는 자동 압축을 끈 효과가 가장 컸습니다. 헬스체크 경량화(유휴 CPU p95 Kafka 81~123% → 5~6%)와 최근 5분만 집계(rt_summary 첫 집계 5.8초 → 2.3초)는 [Delta 튜닝 상세](pipeline/README.md#delta-튜닝-비교)와 [구조 비교와 최적화](docs/presentation/NODEVERSE_파이프라인_구조비교_최적화.md)에 있습니다.</sub>
 
 <sub>그림의 방식과 수치는 측정 당시(2026-11-21) 기준입니다. 압축은 2026-11-27부터 기본이 maintenance 모드로 바뀌어, 스트림 배치 안에서 하지 않고 writer를 멈춘 뒤 `maintain.py`로 따로 실행합니다. → [변경 내용](pipeline/docs/changes/2026-11-27_pipeline_review_fixes.md)</sub>
 

@@ -1,6 +1,6 @@
 # NODEVERSE 파이프라인
 
-게임 이벤트 → 수집 API(`POST /v2/events`) → Kafka 브로커 3대 → Spark Structured Streaming → Delta Lake(Bronze·Silver·Gold) → MongoDB 실시간 컬렉션(`rt_*`)까지 이어지고, Silver를 통과한 이벤트는 원격 작업자가 대시보드용 MySQL·MongoDB에 적재합니다. 읽기 전용 관측소(:8011)가 처리 상태와 경고를 보여 줍니다.
+게임 이벤트 → 수집 API(`POST /v2/events`) → Kafka 브로커 3대 → Spark Structured Streaming → Delta Lake(Bronze·Silver·Gold) → MongoDB 실시간 컬렉션(`rt_*`)까지 이어지고, 중복 제거된 Silver 기록 전체(성공·실패 모두)는 원격 작업자가 대시보드용 MySQL·MongoDB에 적재합니다. 읽기 전용 관측소(:8011)가 처리 상태와 경고를 보여 줍니다.
 
 기준 문서는 「NODEVERSE 파이프라인 파트 구현 지시서」(공통 계약 포함)이고, 지시서와 다르게 정한 부분은 [docs/DECISIONS.md](docs/DECISIONS.md)에 있습니다.
 
@@ -32,7 +32,7 @@
 
 | 단계 | 주기 | 하는 일 |
 |---|---|---|
-| 수집기 | 요청마다 | 키 확인 → 계약 검사 → 토픽 분류 → Kafka `acks=all` 확인 후 202. 잘못된 입력은 422와 DLQ 1건, Kafka 실패(5초)는 503 |
+| 수집기 | 요청마다 | 키 확인 → 토픽 분류 → 계약 검사 → Kafka `acks=all` 확인 후 202. 잘못된 입력은 422와 DLQ 1건, Kafka 실패(5초)는 503 |
 | `bronze` | 5초 | 학습·업데이트·실행 토픽을 원문 그대로 `bronze.game_events`에 append (`maxOffsetsPerTrigger` 10,000) |
 | `silver_learning_events`, `silver_update_events` | 1초 | 상태 저장소로 `event_id` 중복 제거(기본 168시간) → 날짜 7일·UUIDv7 ID 범위로 좁힌 insert-only MERGE → outbox 적재 (기본 maintenance 모드에서는 배치 안 압축 없음) |
 | `silver_audit` | 30초 | `topic:event_id`별 본문 해시를 기억해 같은 ID 다른 본문(`id_conflict`)과 JSON·스키마 오류를 `silver.quarantine`에 원문째 보관 |
@@ -203,10 +203,10 @@ PySpark가 없는 환경에서는 Spark가 필요한 시험(경고 기준선 등
 
 | 구성 요소 | 역할 |
 |---|---|
-| `collector.py` (FastAPI) | `POST /v2/events` 단일 이벤트 수집. 키 확인 → 스키마 검사 → 토픽 분류 → Kafka `acks=all` 확인 후 **202**. 잘못된 입력은 **422 + DLQ**, Kafka 장애는 **503** |
+| `collector.py` (FastAPI) | `POST /v2/events` 단일 이벤트 수집. 키 확인 → 토픽 분류(이벤트 종류로 토픽·키 결정) → 스키마 검사 → Kafka `acks=all` 확인 후 **202**. 잘못된 입력은 **422 + DLQ**, Kafka 장애는 **503** |
 | Kafka 3대 | 토픽 5개, 복제 3·최소 ISR 2, 보관 7일 |
 | `spark/` | Spark 앱 1개·스트리밍 쿼리 7개(원격 적재 시 8개). `delta_stream.py`가 진입점·감독이고 `bronze`·`silver`·`gold`·`periodic`·`sinks`·`compaction` 모듈이 Bronze(원본 보존) → Silver(검증·중복 제거) → Gold(1분·5분 집계) → MongoDB `rt_*`를 처리 |
-| `remote/` (remote-writer) | Silver를 통과한 이벤트를 outbox에 쌓고, 작업자가 원격 MySQL·MongoDB에 서버가 읽는 형태(세션·문제 실행·시도·이벤트)로 적재 |
+| `remote/` (remote-writer) | 중복 제거된 Silver 기록 전체를 outbox에 쌓고, 작업자가 원격 MySQL·MongoDB에 서버가 읽는 형태(세션·문제 실행·시도·이벤트)로 적재 |
 | `observatory/` | 읽기 전용 관측소(:8011). 쿼리별 처리 속도, 적재 상태별 건수·최대 대기, 경고·복구 이력과 알림 센터 |
 | `simulator.py`, `spark/verify.py`, `spark/probe_latency.py` | 계약 점검·부하 시험·행 수 대조·지연 측정 |
 | `launcher.py` | 게임 실행기. 실행·하트비트·종료 이벤트를 SQLite 큐에 보관 후 전송 |
